@@ -8,7 +8,7 @@ COPY gradle gradle
 RUN chmod +x gradlew && ./gradlew --no-daemon dependencies > /dev/null 2>&1 || true
 
 COPY src src
-# 테스트는 Jenkins 가 이미 돌렸으므로 이미지 빌드에서는 생략 (7장 참고)
+# 테스트는 GitHub Actions 의 backend job 이 이미 돌렸으므로 이미지 빌드에서는 생략
 RUN ./gradlew --no-daemon bootJar -x test
 
 # ---------- 2단계: 실행 ----------
