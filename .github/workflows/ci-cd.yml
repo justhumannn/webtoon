@@ -1,0 +1,218 @@
+# CI: 모든 push / PR 에서 백엔드 테스트 + 프론트 린트·빌드
+# CD: main 에 push 되면 이미지 빌드 → GHCR push → EC2 배포 → 헬스체크 → 실패하면 이전 버전으로 롤백
+#
+# 필요한 설정 (GitHub 저장소 → Settings → Secrets and variables → Actions)
+#   Secrets
+#     EC2_HOST         앱 서버 주소 (탄력적 IP 또는 도메인)
+#     EC2_SSH_KEY      배포 전용 SSH 개인키 (ed25519)
+#     EC2_KNOWN_HOSTS  `ssh-keyscan -t ed25519 <EC2_HOST>` 결과 (서버 진짜 여부 확인용)
+#   Variables
+#     DEPLOY_ENABLED     'true' 일 때만 이미지 push + 배포 (처음엔 비워 두고 CI 만 통과시키기)
+#     APP_DOMAIN         webtoon.quest
+#     AWS_REGION         EC2 가 있는 리전 (예: ap-northeast-2)
+#     AWS_ROLE_ARN       GitHub OIDC 로 맡을 IAM 역할 ARN (보안 그룹 규칙 추가/삭제 권한만)
+#     EC2_SG_ID          앱 서버 보안 그룹 ID (sg-...)
+#     EC2_USER           (선택) 기본 ubuntu
+#     IMAGE_PLATFORM     (선택) 기본 linux/amd64, t4g 같은 Arm 인스턴스면 linux/arm64
+# 자세한 원리와 설정 순서: docs/INFRA_GUIDE.md 6~7장
+
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 기본 권한은 읽기만. 필요한 job 에서만 늘린다 (최소 권한 원칙)
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend test & build
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v6 # Gradle 의존성/빌드 캐시
+      - run: chmod +x gradlew
+      - run: ./gradlew --no-daemon test bootJar
+      - name: Upload test report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-test-report
+          path: backend/build/reports/tests/test
+          retention-days: 7
+
+  frontend:
+    name: Frontend lint & build
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  images:
+    name: Build & push images
+    needs: [backend, frontend]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write # GHCR 에 push (별도 토큰 없이 GITHUB_TOKEN 사용)
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: meta
+        name: Image tag = short commit SHA
+        run: |
+          echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "repo=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"   # 이미지 이름은 소문자만
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Backend image
+        uses: docker/build-push-action@v7
+        with:
+          context: backend
+          platforms: ${{ vars.IMAGE_PLATFORM || 'linux/amd64' }}
+          push: true
+          tags: ${{ steps.meta.outputs.repo }}/webtoon-backend:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
+      - name: Frontend image
+        uses: docker/build-push-action@v7
+        with:
+          context: frontend
+          platforms: ${{ vars.IMAGE_PLATFORM || 'linux/amd64' }}
+          push: true
+          tags: ${{ steps.meta.outputs.repo }}/webtoon-frontend:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,scope=frontend,mode=max
+
+  deploy:
+    name: Deploy to EC2
+    needs: images
+    runs-on: ubuntu-24.04
+    environment:
+      name: production
+      url: https://${{ vars.APP_DOMAIN }}
+    # 배포가 겹치지 않게 한 번에 하나씩 (진행 중인 배포는 취소하지 않고 기다림)
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read # 서버가 GHCR 에서 이미지를 받을 때 쓸 임시 토큰
+      id-token: write # AWS 에 GitHub OIDC 로 로그인 (AWS 액세스 키를 저장하지 않음)
+    env:
+      TAG: ${{ needs.images.outputs.tag }}
+      DOMAIN: ${{ vars.APP_DOMAIN }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: AWS login (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # SSH(22)는 평소 '내 IP'에만 열려 있다. 배포하는 동안만 이 러너의 IP 를 열고, 끝나면 반드시 닫는다.
+      - name: Open SSH for this runner
+        id: sg
+        run: |
+          ip="$(curl -fsS https://checkip.amazonaws.com)"
+          echo "::add-mask::$ip"
+          echo "cidr=$ip/32" >> "$GITHUB_OUTPUT"
+          aws ec2 authorize-security-group-ingress \
+            --group-id "${{ vars.EC2_SG_ID }}" \
+            --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$ip/32,Description=github-actions-deploy}]" \
+            > /dev/null
+
+      - name: SSH setup
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+          HOST: ${{ secrets.EC2_HOST }}
+          USER_NAME: ${{ vars.EC2_USER || 'ubuntu' }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # accept-new 가 아니라 yes: 미리 등록한 서버 키와 다르면 접속하지 않는다 (가짜 서버 방지)
+          cat > ~/.ssh/config <<EOF
+          Host app
+            HostName $HOST
+            User $USER_NAME
+            IdentityFile ~/.ssh/deploy_key
+            StrictHostKeyChecking yes
+            ConnectTimeout 15
+          EOF
+          ssh app true
+
+      - name: Remember current tag (for rollback)
+        id: prev
+        run: |
+          prev="$(ssh app "grep '^TAG=' /opt/webtoon/.env | cut -d= -f2" || true)"
+          echo "tag=$prev" >> "$GITHUB_OUTPUT"
+          echo "이전 태그: ${prev:-(없음)} → 새 태그: $TAG"
+
+      - name: Upload compose / nginx / deploy script
+        run: scp -r deploy/docker-compose.yml deploy/deploy.sh deploy/nginx app:/opt/webtoon/
+
+      - name: Deploy
+        id: deploy
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 토큰은 명령줄이 아니라 표준입력으로 넘긴다 (서버의 ps / 셸 기록에 남지 않게)
+          printf '%s' "$GHCR_TOKEN" | ssh app "chmod +x /opt/webtoon/deploy.sh && GHCR_USER='${{ github.actor }}' /opt/webtoon/deploy.sh '$TAG'"
+
+      # 서버 안에서 nginx → backend 까지 실제 HTTPS 경로로 확인. DNS 에 의존하지 않도록 도메인을 127.0.0.1 로 고정한다.
+      - name: Health check
+        run: |
+          ssh app "for i in \$(seq 1 24); do
+            if curl -fsS --resolve '$DOMAIN:443:127.0.0.1' 'https://$DOMAIN/actuator/health' | grep -q '\"status\":\"UP\"'; then
+              echo '헬스체크 통과'; exit 0
+            fi
+            echo \"대기 중... (\$i/24)\"; sleep 5
+          done
+          echo '헬스체크 실패'; docker compose -f /opt/webtoon/docker-compose.yml ps; exit 1"
+
+      - name: Rollback
+        if: failure() && steps.deploy.outcome != 'skipped' && steps.prev.outputs.tag != ''
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREV_TAG: ${{ steps.prev.outputs.tag }}
+        run: |
+          echo "롤백: $PREV_TAG"
+          printf '%s' "$GHCR_TOKEN" | ssh app "GHCR_USER='${{ github.actor }}' /opt/webtoon/deploy.sh '$PREV_TAG'"
+
+      - name: Close SSH for this runner
+        if: always() && steps.sg.outputs.cidr != ''
+        run: |
+          aws ec2 revoke-security-group-ingress \
+            --group-id "${{ vars.EC2_SG_ID }}" \
+            --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=${{ steps.sg.outputs.cidr }}}]" \
+            > /dev/null

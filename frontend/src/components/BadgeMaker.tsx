@@ -11,8 +11,6 @@ import { Field, Select, Toggle } from "./controls";
 import { SheetPreview } from "./SheetPreview";
 import { TitlePicker } from "./TitlePicker";
 
-const EXAMPLE_URL = "https://comic.naver.com/community/u/aaaa/badge";
-
 const DEFAULT_OPTIONS: SheetOptions = {
   columns: 4,
   sort: "default",
@@ -171,7 +169,7 @@ export function BadgeMaker() {
             spellCheck={false}
             value={url}
             onChange={(e) => setUrl(e.target.value)}
-            placeholder={EXAMPLE_URL}
+            placeholder="배지 목록 페이지 주소를 붙여 넣으세요"
             className="h-[44px] min-w-0 flex-1 rounded-lg border border-line px-4 text-[15px] outline-none transition placeholder:text-[#b4b7bd] focus:border-[#111]"
           />
           <button
@@ -182,19 +180,27 @@ export function BadgeMaker() {
             {busy ? "불러오는 중" : "불러오기"}
           </button>
         </div>
-        <p className="text-[12px] text-muted">
-          네이버웹툰 → 내 프로필 → 배지 페이지 주소를 그대로 넣으세요.{" "}
-          <button
-            type="button"
-            className="underline underline-offset-2 hover:text-foreground"
-            onClick={() => {
-              setUrl(EXAMPLE_URL);
-              void load(EXAMPLE_URL, options.includeAdult);
-            }}
-          >
-            예시로 불러오기
-          </button>
-        </p>
+        <div className="rounded-lg bg-soft px-4 py-3 text-[12px] leading-relaxed text-muted">
+          <p className="font-bold text-[#4a4d52]">배지 목록 링크 찾는 법</p>
+          <ol className="mt-1 list-decimal space-y-0.5 pl-4">
+            <li>
+              네이버웹툰 홈(<span className="text-[#4a4d52]">comic.naver.com</span>)에 로그인한 상태로 들어가요.
+            </li>
+            <li>
+              위쪽 메뉴에서 <b className="text-[#4a4d52]">CREATOR&apos;S</b>를 눌러요.
+            </li>
+            <li>
+              CREATOR&apos;S 화면 <b className="text-[#4a4d52]">왼쪽 위의 내 프로필</b>을 눌러요.
+            </li>
+            <li>
+              프로필에서 <b className="text-[#4a4d52]">배지 목록</b>으로 들어가요.
+            </li>
+            <li>브라우저 주소창의 주소를 복사해서 위 칸에 붙여 넣고 불러오기를 눌러요.</li>
+          </ol>
+          <p className="mt-1.5">
+            배지가 비공개로 설정되어 있으면 불러올 수 없어요. 프로필 설정에서 찐팬 배지를 공개로 바꿔 주세요.
+          </p>
+        </div>
         {status.kind !== "idle" && (
           <div
             role="status"

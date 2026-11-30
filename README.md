@@ -4,7 +4,7 @@
 찐팬 배지 목록(썸네일, 작품명, 찐팬 점수, 작품 색)을 한 장 또는 여러 장의 이미지로 만들어 저장하는 **비영리 개인 프로젝트**입니다.
 
 > 약관 검토 결과와 위험 줄이는 장치는 [docs/TERMS_REVIEW.md](docs/TERMS_REVIEW.md)에 정리했어요.
-> 배포(AWS EC2 + Docker + Jenkins)는 [docs/INFRA_GUIDE.md](docs/INFRA_GUIDE.md)를 보며 직접 해 보세요.
+> 배포(AWS EC2 + Docker + GitHub Actions)는 [docs/INFRA_GUIDE.md](docs/INFRA_GUIDE.md)를 보며 직접 해 보세요.
 
 ## 구조
 
